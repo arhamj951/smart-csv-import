@@ -6,7 +6,7 @@ Turn a spreadsheet with whatever column names it happens to have into a clean fi
 
 ![Smart CSV Import: column matches marked as matched by a rule or suggested by AI with a confidence score, next to the editable list of fields to import into](docs/screenshot.png)
 
-I built AI-assisted CSV import in production. This is a standalone rebuild of the idea, written from scratch.
+An original app, designed and written from scratch. It explores how to import messy files with rules first and AI second.
 
 ## What it does
 
