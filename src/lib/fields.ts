@@ -1,55 +1,39 @@
-/** The shape we import into. Each field knows its common header names and how to clean and check a value. */
-export interface Field {
-  key: string;
-  label: string;
-  required?: boolean;
-  aliases: string[];
-  /** Return the cleaned value, or an error message. Empty input is handled before this is called. */
-  clean: (raw: string) => { value: string } | { error: string };
-}
+import type { FieldType } from './values';
 
-const ok = (value: string) => ({ value });
-const bad = (error: string) => ({ error });
+/** The shape we import into. `id` never changes; `key` is the column name in the exported file. */
+export interface Field { id: string; key: string; label: string; type: FieldType; required: boolean; aliases: string[] }
 
-const MONTHS = ['jan', 'feb', 'mar', 'apr', 'may', 'jun', 'jul', 'aug', 'sep', 'oct', 'nov', 'dec'];
-const iso = (y: number, m: number, d: number) => {
-  const dt = new Date(Date.UTC(y, m - 1, d));
-  return dt.getUTCFullYear() === y && dt.getUTCMonth() === m - 1 && dt.getUTCDate() === d
-    ? `${y}-${String(m).padStart(2, '0')}-${String(d).padStart(2, '0')}` : null;
-};
+/** Compare names loosely: "E-mail", "e_mail" and "eMail" are all the same thing. */
+export const norm = (h: string) => h.replace(/(\p{Ll})(\p{Lu})/gu, '$1 $2').toLowerCase().replace(/[_\-./]+/g, ' ').replace(/[^\p{L}\p{N} ]/gu, '').replace(/\s+/g, ' ').trim();
 
-/** Accepts 2024-03-05, 05/03/2024 (day first), 5 Mar 2024, March 5, 2024. Ambiguous a/b/yyyy is read day-first. */
-export function cleanDate(raw: string): string | null {
-  const s = raw.trim();
-  let m = s.match(/^(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})/);
-  if (m) return iso(+m[1]!, +m[2]!, +m[3]!);
-  m = s.match(/^(\d{1,2})[-/.](\d{1,2})[-/.](\d{2,4})$/);
-  if (m) { const y = +m[3]! < 100 ? 2000 + +m[3]! : +m[3]!; return iso(y, +m[2]!, +m[1]!) ?? iso(y, +m[1]!, +m[2]!); }
-  m = s.match(/^(\d{1,2})\s+([a-z]+)\.?,?\s+(\d{4})$/i);
-  if (m) { const mo = MONTHS.indexOf(m[2]!.slice(0, 3).toLowerCase()) + 1; return mo ? iso(+m[3]!, mo, +m[1]!) : null; }
-  m = s.match(/^([a-z]+)\.?\s+(\d{1,2}),?\s+(\d{4})$/i);
-  if (m) { const mo = MONTHS.indexOf(m[1]!.slice(0, 3).toLowerCase()) + 1; return mo ? iso(+m[3]!, mo, +m[2]!) : null; }
-  return null;
-}
+const field = (id: string, label: string, type: FieldType, required: boolean, aliases: string[]): Field => ({ id, key: id, label, type, required, aliases });
 
-export const FIELDS: Field[] = [
-  { key: 'first_name', label: 'First name', required: true, aliases: ['first name', 'firstname', 'first', 'given name', 'forename'], clean: (v) => ok(v) },
-  { key: 'last_name', label: 'Last name', aliases: ['last name', 'lastname', 'last', 'surname', 'family name'], clean: (v) => ok(v) },
-  {
-    key: 'email', label: 'Email', required: true, aliases: ['email', 'e-mail', 'email address', 'mail'],
-    clean: (v) => { const e = v.toLowerCase(); return /^[^\s@]+@[^\s@]+\.[a-z]{2,}$/.test(e) ? ok(e) : bad('not a valid email'); },
-  },
-  {
-    key: 'phone', label: 'Phone', aliases: ['phone', 'phone number', 'telephone', 'mobile', 'cell', 'tel'],
-    clean: (v) => { const d = v.replace(/[^\d+]/g, ''); const digits = d.replace(/\D/g, ''); return digits.length >= 7 && digits.length <= 15 ? ok(d.startsWith('+') ? `+${digits}` : digits) : bad('phone number has the wrong number of digits'); },
-  },
-  { key: 'company', label: 'Company', aliases: ['company', 'company name', 'organisation', 'organization', 'employer'], clean: (v) => ok(v) },
-  { key: 'job_title', label: 'Job title', aliases: ['job title', 'title', 'role', 'position'], clean: (v) => ok(v) },
-  { key: 'country', label: 'Country', aliases: ['country', 'nation'], clean: (v) => ok(v) },
-  {
-    key: 'signup_date', label: 'Sign-up date', aliases: ['signup date', 'sign up date', 'created', 'created at', 'joined', 'date joined', 'registered'],
-    clean: (v) => { const d = cleanDate(v); return d ? ok(d) : bad('date not recognised'); },
-  },
+export const DEFAULT_FIELDS: Field[] = [
+  field('first_name', 'First name', 'text', true, ['firstname', 'first', 'given name', 'forename']),
+  field('last_name', 'Last name', 'text', false, ['lastname', 'last', 'surname', 'family name']),
+  field('email', 'Email', 'email', true, ['e-mail', 'email address', 'e-mail address', 'mail']),
+  field('phone', 'Phone', 'phone', false, ['phone number', 'telephone', 'mobile', 'cell', 'tel']),
+  field('company', 'Company', 'text', false, ['company name', 'organisation', 'organization', 'employer']),
+  field('job_title', 'Job title', 'text', false, ['title', 'role', 'position']),
+  field('country', 'Country', 'text', false, ['nation']),
+  field('signup_date', 'Sign-up date', 'date', false, ['signup date', 'created', 'created at', 'joined', 'date joined', 'registered']),
 ];
 
-export const fieldByKey = new Map(FIELDS.map((f) => [f.key, f]));
+export const keyFor = (label: string) => norm(label).replace(/ /g, '_');
+
+/** Why a field can't be called this, or null if it can. */
+export function labelProblem(fields: Field[], id: string | null, label: string): string | null {
+  const key = keyFor(label);
+  if (!key) return 'Give the field a name.';
+  const clash = fields.find((f) => f.id !== id && (f.key === key || norm(f.label) === norm(label)));
+  return clash ? `Another field is already called ${clash.label}.` : null;
+}
+
+export function newField(fields: Field[], wanted: string, type: FieldType): Field {
+  const base = keyFor(wanted) ? wanted.trim().slice(0, 60) : 'New field';
+  let label = base;
+  for (let n = 2; labelProblem(fields, null, label); n++) label = `${base} ${n}`;
+  let id = keyFor(label);
+  while (fields.some((f) => f.id === id)) id += '_';
+  return { id, key: keyFor(label), label, type, required: false, aliases: [] };
+}

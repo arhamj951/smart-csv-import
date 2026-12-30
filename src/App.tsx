@@ -1,171 +1,159 @@
-import { useMemo, useRef, useState } from 'react';
-import { parseCsv, toCsv, type Table } from './lib/csv';
-import { FIELDS } from './lib/fields';
-import { ruleMatch, type Match } from './lib/match';
-import { checkRows, missingRequired } from './lib/rows';
+import { useEffect, useRef, useState } from 'react';
+import { MAX_BYTES, readBytes, readText, type Table } from './lib/csv';
+import { missingRequired } from './lib/rows';
+import { commit, mergeAi, redo, startSession, undo, type Doc, type Session } from './lib/session';
 import { aiMatch } from './ai';
-import { SAMPLE, SAMPLE_NAME } from './sample';
+import { bigSample, SAMPLE, SAMPLE_NAME } from './sample';
+import { MatchStep, type AiState } from './components/MatchStep';
+import { Review } from './components/Review';
+import { Upload } from './components/Upload';
 
 const REPO = 'https://github.com/arhamj951/smart-csv-import';
-type Step = 'upload' | 'match' | 'done';
+const STEPS = ['Choose a file', 'Match columns', 'Fix and save'];
+const paint = () => new Promise((r) => setTimeout(r, 30));
 
 export function App() {
-  const [step, setStep] = useState<Step>('upload');
-  const [fileName, setFileName] = useState('');
-  const [table, setTable] = useState<Table | null>(null);
-  const [matches, setMatches] = useState<Match[]>([]);
-  const [aiState, setAiState] = useState<'idle' | 'working' | 'done' | 'failed'>('idle');
+  const [session, setSession] = useState<Session | null>(null);
+  const [previous, setPrevious] = useState<Session | null>(null);
+  const [ai, setAi] = useState<AiState>('idle');
+  const [useAi, setUseAi] = useState(true);
+  const [reading, setReading] = useState('');
   const [error, setError] = useState('');
-  const fileInput = useRef<HTMLInputElement>(null);
+  const [said, setSaid] = useState('');
+  const [dragging, setDragging] = useState(false);
+  const asking = useRef<AbortController | null>(null);
+  const loads = useRef(0);
 
-  async function load(text: string, name: string) {
-    setError('');
-    const t = parseCsv(text);
-    if (!t.headers.length || !t.rows.length) { setError("That file has no rows to import. Check it's a CSV with a header row."); return; }
-    if (t.rows.length > 5000) { setError('This demo handles up to 5,000 rows. Try a smaller file.'); return; }
-    const rules = ruleMatch(t.headers);
-    setTable(t); setFileName(name); setMatches(rules); setStep('match');
-    if (rules.every((m) => m.field)) { setAiState('done'); return; }
-    setAiState('working');
+  const step = !session ? 0 : session.step === 'match' ? 1 : 2;
+  const ready = !!session && !missingRequired(session.doc.fields, session.doc.matches).length && session.doc.matches.some((m) => m.field);
+
+  const stopAi = () => { asking.current?.abort(); asking.current = null; };
+
+  async function askAi(s: Session) {
+    stopAi();
     const ctrl = new AbortController();
+    asking.current = ctrl;
+    setAi('working');
     const timer = setTimeout(() => ctrl.abort(), 30_000);
-    try { setMatches(await aiMatch(t, rules, ctrl.signal)); setAiState('done'); }
-    catch (e) { console.warn('Smart CSV Import: AI unavailable', e); setAiState('failed'); }
-    finally { clearTimeout(timer); }
+    try {
+      const list = await aiMatch(s.headers, s.doc, ctrl.signal);
+      if (asking.current !== ctrl) return;
+      setSession((now) => now && mergeAi(now, list));
+      setAi('done');
+    } catch (e) {
+      if (asking.current !== ctrl) return; // stopped on purpose
+      console.warn('Smart CSV Import: AI unavailable', e);
+      setAi('failed');
+    } finally { clearTimeout(timer); }
   }
 
-  const results = useMemo(() => (table ? checkRows(table, matches) : []), [table, matches]);
-  const good = results.filter((r) => !r.errors.length);
-  const badRows = results.filter((r) => r.errors.length);
-  const missing = missingRequired(matches);
-  const mappedFields = FIELDS.filter((f) => matches.some((m) => m.field === f.key));
-
-  const choose = (col: number, field: string) => setMatches((ms) => ms.map((m, i) => {
-    if (i === col) return field ? { field, source: 'you' } : { field: null, source: null };
-    return field && m.field === field ? { field: null, source: null } : m; // a field can only be used once
-  }));
-
-  function download() {
-    const csv = toCsv(mappedFields.map((f) => f.key), good.map((r) => mappedFields.map((f) => r.values[f.key] ?? '')));
-    const a = document.createElement('a');
-    a.href = URL.createObjectURL(new Blob([csv], { type: 'text/csv' }));
-    a.download = fileName.replace(/\.csv$/i, '') + '-clean.csv';
-    a.click();
-    URL.revokeObjectURL(a.href);
+  /** `read` may throw an Error with a message for the person. */
+  async function load(name: string, read: () => Promise<Table> | Table) {
+    const turn = ++loads.current;
+    setError(''); setSaid(''); setReading(name);
+    await paint();
+    try {
+      const table = await read();
+      if (turn !== loads.current) return;
+      const s = startSession(table, name);
+      setSession(s); setPrevious(null);
+      const unmatched = s.doc.matches.some((m) => !m.field);
+      if (unmatched && useAi) askAi(s);
+      else setAi(unmatched ? 'off' : 'done');
+    } catch (e) {
+      if (turn === loads.current) setError(e instanceof Error && e.message ? e.message : "That file couldn't be read.");
+    } finally { if (turn === loads.current) setReading(''); }
   }
 
-  const reset = () => { setStep('upload'); setTable(null); setMatches([]); setAiState('idle'); setError(''); };
+  const loadFile = (f: File) => load(f.name, async () => {
+    if (f.size > MAX_BYTES) throw new Error('That file is over 25 MB. Split it and try again.');
+    return readBytes(new Uint8Array(await f.arrayBuffer()));
+  });
+  const loadSample = (big: boolean) => load(big ? 'customers-10000.csv' : SAMPLE_NAME, () => readText(big ? bigSample(10_000) : SAMPLE));
+
+  const change = (edit: (d: Doc) => Doc, did: string) => { setSession((s) => s && commit(s, edit(s.doc), did)); setSaid(did); };
+  const back = () => { const last = session?.past.at(-1); if (last) { setSession(undo(session!)); setSaid(`Undone: ${last.did}`); } };
+  const again = () => { const next = session?.future[0]; if (next) { setSession(redo(session!)); setSaid(`Redone: ${next.did}`); } };
+  const go = (to: Session['step']) => {
+    if (to === 'review' && ai === 'working') { stopAi(); setAi('off'); }
+    setSaid('');
+    setSession((s) => s && { ...s, step: to });
+  };
+  const startOver = () => { if (ai === 'working') { stopAi(); setAi('off'); } setPrevious(session); setSession(null); setSaid(''); setError(''); };
+
+  // Page-wide drop, paste and undo keys. The ref always holds this render's handlers.
+  const live = { drop(f: File | undefined) {
+    if (!f) return;
+    if (session) setSaid('Choose Start over before opening another file'); else loadFile(f);
+  }, paste(e: ClipboardEvent) {
+    const text = e.clipboardData?.getData('text/plain');
+    if (!session && text?.trim()) load('pasted-cells.csv', () => readText(text));
+  }, key(e: KeyboardEvent) {
+    const typing = (e.target as HTMLElement).closest?.('input:not([type=checkbox]), textarea, dialog');
+    if (typing || !(e.metaKey || e.ctrlKey) || e.altKey) return;
+    const k = e.key.toLowerCase();
+    if (k === 'z' && !e.shiftKey) { e.preventDefault(); back(); }
+    else if ((k === 'z' && e.shiftKey) || k === 'y') { e.preventDefault(); again(); }
+  } };
+  const handlers = useRef(live);
+  useEffect(() => { handlers.current = live; });
+  useEffect(() => {
+    const over = (e: DragEvent) => { if (e.dataTransfer?.types.includes('Files')) { e.preventDefault(); setDragging(true); } };
+    const leave = (e: DragEvent) => { if (!e.relatedTarget) setDragging(false); };
+    const drop = (e: DragEvent) => { setDragging(false); if (e.dataTransfer?.types.includes('Files')) { e.preventDefault(); handlers.current.drop(e.dataTransfer.files[0]); } };
+    const paste = (e: ClipboardEvent) => handlers.current.paste(e);
+    const key = (e: KeyboardEvent) => handlers.current.key(e);
+    window.addEventListener('dragover', over); window.addEventListener('dragleave', leave); window.addEventListener('drop', drop);
+    window.addEventListener('paste', paste); window.addEventListener('keydown', key);
+    return () => {
+      window.removeEventListener('dragover', over); window.removeEventListener('dragleave', leave); window.removeEventListener('drop', drop);
+      window.removeEventListener('paste', paste); window.removeEventListener('keydown', key);
+    };
+  }, []);
+
+  const shown = useRef(0);
+  useEffect(() => {
+    if (shown.current !== step) document.querySelector<HTMLElement>('h2[data-step]')?.focus();
+    shown.current = step;
+  }, [step]);
 
   return (
     <div className="app">
       <header className="top">
         <div>
           <h1>Smart CSV Import</h1>
-          <p className="lede">Bring a spreadsheet with whatever column names it has. Columns are matched to the import by simple rules first and AI second, you check the matches, and every row is cleaned and checked before it goes in.</p>
+          <p>Turn a messy spreadsheet into a clean file. Rules match the columns first, AI helps with the rest, and every row is checked.</p>
         </div>
-        <nav className="top-links">{step !== 'upload' && <button className="ghost" onClick={reset}>Start over</button>}<a className="ghost" href={REPO}>Code on GitHub</a></nav>
+        <nav aria-label="Site">
+          {session && <button onClick={startOver}>Start over</button>}
+          <a className="button" href={REPO}>Code on GitHub</a>
+          <a href="https://arhamj951.github.io/">By Arham Jamshaid</a>
+        </nav>
       </header>
 
-      <ol className="stepper" aria-label="Progress">
-        {(['upload', 'match', 'done'] as Step[]).map((s, i) => (
-          <li key={s} className={step === s ? 'on' : (['upload', 'match', 'done'].indexOf(step) > i ? 'past' : '')} aria-current={step === s ? 'step' : undefined}>
-            {['Choose a file', 'Match columns', 'Import'][i]}
-          </li>
-        ))}
-      </ol>
-
-      {step === 'upload' && (
-        <section className="panel drop" onDragOver={(e) => e.preventDefault()} onDrop={async (e) => { e.preventDefault(); const f = e.dataTransfer.files[0]; if (f) load(await f.text(), f.name); }}>
-          <h2>Choose a CSV file</h2>
-          <p className="empty">Drop it here, or pick one. Commas, semicolons and tabs all work. Nothing leaves your browser except the column names and a few sample values, which go to the AI.</p>
-          <div className="actions center">
-            <button className="primary" onClick={() => fileInput.current?.click()}>Choose a file</button>
-            <button className="secondary" onClick={() => load(SAMPLE, SAMPLE_NAME)}>Use a messy sample</button>
+      <div className="steps">
+        <ol aria-label="Progress">
+          {STEPS.map((label, i) => (
+            <li key={label} aria-current={step === i ? 'step' : undefined}>
+              {session && i > 0 && i !== step ? <button disabled={i === 2 && !ready} onClick={() => go(i === 1 ? 'match' : 'review')}><b>{i + 1}</b> {label}</button> : <span><b>{i + 1}</b> {label}</span>}
+            </li>
+          ))}
+        </ol>
+        {session && (
+          <div className="undo">
+            <p className="said" role="status">{said}</p>
+            <button disabled={!session.past.length} onClick={back}>Undo</button>
+            <button disabled={!session.future.length} onClick={again}>Redo</button>
           </div>
-          <input ref={fileInput} type="file" accept=".csv,text/csv,.tsv,text/plain" hidden onChange={async (e) => { const f = e.target.files?.[0]; if (f) load(await f.text(), f.name); e.target.value = ''; }} />
-          {error && <p className="error">{error}</p>}
-        </section>
-      )}
+        )}
+      </div>
 
-      {step === 'match' && table && (
-        <div className="grid">
-          <section className="panel" aria-labelledby="map-h">
-            <div className="panel-head">
-              <h2 id="map-h">Match columns</h2>
-              <span className="tag">{fileName} · {table.rows.length} rows</span>
-            </div>
-            <p className="status" aria-live="polite">
-              {aiState === 'working' && 'Rules matched what they could. Asking the AI about the rest…'}
-              {aiState === 'done' && 'Check the matches below. Change any that look wrong.'}
-              {aiState === 'failed' && "The AI didn't respond, so only the rule matches are filled in. Match the rest yourself."}
-            </p>
-            <table className="map">
-              <thead><tr><th>Your column</th><th>Sample</th><th>Imports as</th></tr></thead>
-              <tbody>
-                {table.headers.map((h, i) => {
-                  const m = matches[i]!;
-                  return (
-                    <tr key={i}>
-                      <td className="col">{h}</td>
-                      <td className="sample">{table.rows.map((r) => r[i]).find(Boolean) ?? '—'}</td>
-                      <td>
-                        <select aria-label={`Import ${h} as`} value={m.field ?? ''} onChange={(e) => choose(i, e.target.value)}>
-                          <option value="">Don't import</option>
-                          {FIELDS.map((f) => <option key={f.key} value={f.key}>{f.label}{f.required ? ' (required)' : ''}</option>)}
-                        </select>
-                        {m.source && <span className={`src ${m.source}`}>{m.source === 'rule' ? 'Matched by name' : m.source === 'ai' ? `AI suggested · ${Math.round((m.confidence ?? 0) * 100)}% sure` : 'Your choice'}</span>}
-                      </td>
-                    </tr>
-                  );
-                })}
-              </tbody>
-            </table>
-          </section>
-
-          <section className="panel" aria-labelledby="check-h" aria-live="polite">
-            <div className="panel-head">
-              <h2 id="check-h">Row check</h2>
-              <span className="tag">{good.length} ready · {badRows.length} with problems</span>
-            </div>
-            {missing.length > 0 ? (
-              <p className="error">Match a column to {missing.map((f) => f.label).join(' and ')} to continue. {missing.length > 1 ? 'They are' : 'It is'} required.</p>
-            ) : (
-              <>
-                {badRows.length > 0 && (
-                  <ul className="problems">
-                    {badRows.map((r) => (
-                      <li key={r.index}><strong>Row {r.index + 2}</strong>{r.errors.map((e, i) => <span key={i}>{e}</span>)}</li>
-                    ))}
-                  </ul>
-                )}
-                <p className="hint">Rows with problems are skipped. Everything else is cleaned: emails lower-cased, phone numbers reduced to digits, dates turned into YYYY-MM-DD.</p>
-                <div className="actions">
-                  <button className="primary" disabled={!good.length} onClick={() => setStep('done')}>Import {good.length} {good.length === 1 ? 'row' : 'rows'}</button>
-                </div>
-              </>
-            )}
-          </section>
-        </div>
-      )}
-
-      {step === 'done' && table && (
-        <section className="panel" aria-labelledby="done-h">
-          <div className="panel-head">
-            <h2 id="done-h">Imported {good.length} of {table.rows.length} rows</h2>
-            <div className="actions tight"><button className="primary" onClick={download}>Download clean CSV</button></div>
-          </div>
-          <div className="scroll">
-            <table className="preview">
-              <thead><tr>{mappedFields.map((f) => <th key={f.key}>{f.label}</th>)}</tr></thead>
-              <tbody>{good.map((r) => <tr key={r.index}>{mappedFields.map((f) => <td key={f.key}>{r.values[f.key] ?? ''}</td>)}</tr>)}</tbody>
-            </table>
-          </div>
-          {badRows.length > 0 && <p className="hint">{badRows.length} skipped: {badRows.map((r) => `row ${r.index + 2}`).join(', ')}. Fix them in the file and import again.</p>}
-        </section>
-      )}
-
-      <footer className="foot">Built by <a href="https://arhamj951.github.io/">Arham Jamshaid</a>. Rules and code do the checking; AI only suggests column matches, and you confirm them.</footer>
+      <main>
+        {!session && <Upload dragging={dragging} reading={reading} error={error} useAi={useAi} previous={previous?.name ?? null}
+          onFile={loadFile} onSample={loadSample} onUseAi={setUseAi} onResume={() => { loads.current++; setReading(''); setSession(previous); setPrevious(null); }} />}
+        {session?.step === 'match' && <MatchStep session={session} ai={ai} change={change} onAskAi={() => askAi(session)} onNext={() => go('review')} />}
+        {session?.step === 'review' && <Review session={session} change={change} say={setSaid} onBack={() => go('match')} />}
+      </main>
     </div>
   );
 }
-
